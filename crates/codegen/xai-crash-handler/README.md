@@ -1,28 +1,48 @@
 # xai-crash-handler
 
-Crash handler for SIGBUS/SIGSEGV with best-effort backtrace capture.
+Cross-platform crash handler with best-effort backtrace capture.
+
+- **Unix**: SIGBUS / SIGSEGV (and related fatal signals) via `sigaction(2)`.
+- **Windows**: access violations and related fatal exceptions via
+  `SetUnhandledExceptionFilter`.
 
 ## How it works
 
-`install()` registers a `sigaction` handler. On crash it writes a binary blob (`GCRX` format) to `crash_dir/last-crash.bin` and restores the terminal via pre-computed escape sequences. The handler uses only async-signal-safe operations for file I/O, terminal restore, and re-raise.
+`install()` registers a platform crash handler. On crash it writes a binary
+blob (`GCRX` format) to `crash_dir/last-crash.bin` and restores the terminal
+via pre-computed escape sequences where applicable.
 
-On next launch, `check_previous_crash()` reads the blob, resolves IPs to symbols via `backtrace`, writes `last-crash-report.txt`, and archives it (keeping the last 5 reports).
+On next launch, `check_previous_crash()` reads the blob, resolves IPs to
+symbols via `backtrace` when available, writes `last-crash-report.txt`, and
+archives it (keeping the last 5 reports).
 
-No-ops on non-unix platforms. On musl-based Linux (release builds), the handler still records signal/address/version but skips frame capture since musl does not provide `backtrace()`.
+On musl-based Linux (release builds), the handler still records
+signal/address/version but may skip frame capture when `backtrace()` is
+unavailable.
 
 ## Limitations
 
 ### Frame capture is best-effort
 
-Frame capture uses two fully async-signal-safe techniques:
-1. The crash instruction pointer is extracted directly from the `ucontext_t` passed by the kernel.
-2. Additional frames are captured by walking the frame-pointer chain (RBP on x86_64, x29 on aarch64) with raw pointer reads.
+Frame capture uses async-signal-safe / exception-safe techniques:
 
-In release builds without `-C force-frame-pointers`, the frame-pointer chain may be incomplete or empty (the compiler omits frame pointers by default for optimization). The crash PC is always captured. In debug/dev builds, frame pointers are retained by default, producing fuller call stacks.
+1. The crash instruction pointer is taken from the OS context (`ucontext_t` on
+   Unix; `CONTEXT` on Windows x86_64).
+2. Additional frames are captured by walking the frame-pointer chain when
+   available (RBP on x86_64, x29 on aarch64 Unix).
 
-### sigaltstack is per-thread
+In release builds without `-C force-frame-pointers`, the frame-pointer chain
+may be incomplete or empty. The crash PC is captured on Unix and on Windows
+x86_64. Windows ARM64 currently records the fault without a reliable frame
+walk (CONTEXT layout is intentionally not assumed).
 
-The alternate signal stack is installed only on the thread that calls `install()`. Tokio worker threads do not inherit it. Stack overflows on worker threads will still trigger the handler (sigaction is process-wide), but without altstack protection the handler itself may fault on the overflowed stack.
+### sigaltstack is per-thread (Unix)
+
+The alternate signal stack is installed only on the thread that calls
+`install()`. Tokio worker threads do not inherit it. Stack overflows on
+worker threads will still trigger the handler (sigaction is process-wide),
+but without altstack protection the handler itself may fault on the
+overflowed stack.
 
 ## Usage
 
@@ -38,8 +58,8 @@ if let Some(r) = xai_crash_handler::check_previous_crash(&crash_dir) {
     eprintln!("Report: {}", r.report_path.display());
 }
 
-// install() before any threads or async runtime — sigaltstack is per-thread.
-// Creates crash_dir if it does not exist.
+// install() before any threads or async runtime — sigaltstack is per-thread
+// on Unix. Creates crash_dir if it does not exist.
 xai_crash_handler::install(xai_crash_handler::CrashHandlerConfig {
     app_version: env!("CARGO_PKG_VERSION").to_string(),
     crash_dir,

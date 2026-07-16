@@ -7,14 +7,26 @@ CLI flags. This document covers the common options.
 
 ## Precedence
 
-Configuration is resolved in this order (highest priority first):
+File-based configuration layers are merged **lowest → highest priority**
+(later layers win). This matches the `xai-grok-config` loader:
 
-1. **CLI flags** (e.g., `--yolo`, `--model`, `--sandbox`)
-2. **Environment variables** (e.g., `XAI_API_KEY`, `GROK_MEMORY`)
-3. **config.toml** (`~/.grok/config.toml`)
-4. **Managed / requirements config** (local files your org may deploy, e.g.
-   `managed_config.toml` / `requirements.toml`)
-5. **Built-in defaults**
+1. **Built-in defaults**
+2. **System managed config** (`/etc/grok/managed_config.toml`)
+3. **User managed config** (`~/.grok/managed_config.toml`)
+4. **User config.toml** (`~/.grok/config.toml`)
+5. **User requirements** (`~/.grok/requirements.toml` — cloud-cached / signed policy)
+6. **System requirements** (`/etc/grok/requirements.toml`)
+7. **macOS MDM managed preferences** (`ai.x.grok`, admin-forced) — macOS only
+
+**CLI flags** and many **environment variables** still override file settings
+for the options they cover (for example `--model`, `--sandbox`, `XAI_API_KEY`).
+Some nested keys document a more specific order (see
+`[toolset.ask_user_question]` below); when in doubt, prefer requirements /
+managed policy for org-enforced values.
+
+Organizational **requirements** and managed config therefore outrank a user's
+`config.toml`. If your org deploys `requirements.toml`, local `config.toml`
+cannot weaken those constraints.
 
 ---
 
