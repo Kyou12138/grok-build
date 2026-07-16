@@ -56,7 +56,10 @@ Requirements:
   `rustup` installs it automatically on first build.
 - **protoc** — proto codegen resolves [`bin/protoc`](bin/protoc) (a
   [dotslash](https://dotslash-cli.com) launcher) or falls back to a `protoc` on
-  `PATH` / `$PROTOC`.
+  `PATH` / `$PROTOC`. Install [dotslash](https://dotslash-cli.com) so the
+  hermetic wrapper can fetch the pinned protobuf release for your host
+  (`macos-aarch64`, `macos-x86_64`, `linux-x86_64`, `linux-aarch64`,
+  `windows-x86_64`).
 - macOS and Linux are supported build hosts; Windows builds are best-effort
   and not currently tested from this tree.
 
