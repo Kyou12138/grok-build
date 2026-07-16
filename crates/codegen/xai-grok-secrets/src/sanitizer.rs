@@ -110,8 +110,52 @@ pub fn redact_secrets(input: &str) -> Cow<'_, str> {
     Cow::Owned(s)
 }
 
+/// JSON object keys whose **entire string value** is treated as secret.
+///
+/// Shape-based [`redact_secrets`] only sees the value text. Structured payloads
+/// like `{"password":"supersecret123"}` never contain `password=` in the value,
+/// so key-aware redaction is required for telemetry and export scrubbing.
+///
+/// Names align with [`SECRET_ASSIGNMENT_REGEX`] / [`SENSITIVE_QUERY_PARAMS`]
+/// (case-insensitive). Bare `"key"` is included for parity with URL query
+/// redaction; prefer longer names when adding new entries.
+const SENSITIVE_JSON_KEYS: &[&str] = &[
+    "access_token",
+    "api_key",
+    "apikey",
+    "api-key",
+    "assertion",
+    "auth",
+    "client_secret",
+    "client-secret",
+    "code",
+    "code_verifier",
+    "id_token",
+    "id-token",
+    "key",
+    "password",
+    "refresh_token",
+    "refresh-token",
+    "requested_token",
+    "secret",
+    "session_id",
+    "session-id",
+    "state",
+    "subject_token",
+    "token",
+];
+
+fn is_sensitive_json_key(key: &str) -> bool {
+    SENSITIVE_JSON_KEYS
+        .iter()
+        .any(|k| key.eq_ignore_ascii_case(k))
+}
+
 /// Use [`redact_json_string_values`] for the standard scrub; use this
 /// directly only when composing a custom one.
+///
+/// Does **not** consult object keys — only visits string leaves. Prefer
+/// [`redact_json_string_values`] when scrubbing structured JSON.
 pub fn walk_json_strings(value: &mut serde_json::Value, f: &mut impl FnMut(&mut String)) {
     match value {
         serde_json::Value::String(s) => f(s),
@@ -121,12 +165,59 @@ pub fn walk_json_strings(value: &mut serde_json::Value, f: &mut impl FnMut(&mut 
     }
 }
 
+/// Scrub a flat property map (Mixpanel-style `HashMap` of JSON values).
+///
+/// Sensitive **keys** replace non-empty string values wholesale; remaining
+/// values still receive nested [`redact_json_string_values`] scrubbing.
+pub fn redact_json_property_map(map: &mut std::collections::HashMap<String, serde_json::Value>) {
+    for (key, child) in map.iter_mut() {
+        redact_json_entry(key, child);
+    }
+}
+
+/// Scrub secrets in a JSON value tree.
+///
+/// 1. Object entries with a sensitive key (see [`SENSITIVE_JSON_KEYS`]) have
+///    string values replaced wholesale with `[REDACTED_SECRET]`.
+/// 2. All string leaves still pass through [`redact_secrets`] for shape-based
+///    tokens (PATs, JWTs, PEM, etc.) nested under non-sensitive keys.
 pub fn redact_json_string_values(value: &mut serde_json::Value) {
-    walk_json_strings(value, &mut |s| {
-        if let Cow::Owned(replaced) = redact_secrets(s) {
-            *s = replaced;
+    match value {
+        serde_json::Value::String(s) => {
+            if let Cow::Owned(replaced) = redact_secrets(s) {
+                *s = replaced;
+            }
         }
-    });
+        serde_json::Value::Array(arr) => {
+            for v in arr.iter_mut() {
+                redact_json_string_values(v);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            // Collect keys first so we can mutably walk values without
+            // holding a key borrow across the match.
+            let keys: Vec<String> = map.keys().cloned().collect();
+            for key in keys {
+                let Some(child) = map.get_mut(&key) else {
+                    continue;
+                };
+                redact_json_entry(&key, child);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn redact_json_entry(key: &str, child: &mut serde_json::Value) {
+    if is_sensitive_json_key(key) {
+        if let serde_json::Value::String(s) = child {
+            if !s.is_empty() {
+                *s = REDACTED.to_owned();
+            }
+            return;
+        }
+    }
+    redact_json_string_values(child);
 }
 
 fn redact_urls_in(text: &str) -> String {
@@ -476,6 +567,63 @@ mod tests {
     fn leaves_unrelated_strings_alone() {
         let input = "https://api.example.com/v1/health?region=us-east-1";
         assert_eq!(redact_secrets(input), input);
+    }
+
+    #[test]
+    fn redact_json_string_values_redacts_sensitive_keys() {
+        let mut value = serde_json::json!({
+            "password": "supersecret123",
+            "api_key": "abcdefghijklmnop",
+            "token": "my-session-token-value",
+            "username": "alice",
+            "nested": {
+                "client_secret": "cs_live_abcdefgh",
+                "region": "us-east-1"
+            }
+        });
+        redact_json_string_values(&mut value);
+        assert_eq!(value["password"], REDACTED);
+        assert_eq!(value["api_key"], REDACTED);
+        assert_eq!(value["token"], REDACTED);
+        assert_eq!(value["username"], "alice");
+        assert_eq!(value["nested"]["client_secret"], REDACTED);
+        assert_eq!(value["nested"]["region"], "us-east-1");
+    }
+
+    #[test]
+    fn redact_json_string_values_is_case_insensitive_on_keys() {
+        let mut value = serde_json::json!({ "Password": "supersecret123" });
+        redact_json_string_values(&mut value);
+        assert_eq!(value["Password"], REDACTED);
+    }
+
+    #[test]
+    fn redact_json_string_values_still_shape_redacts_under_safe_keys() {
+        let mut value = serde_json::json!({
+            "note": fixture(&["leaked ghp_", "0123456789abcdefghijABCDEFGHIJ012345"])
+        });
+        redact_json_string_values(&mut value);
+        let note = value["note"].as_str().unwrap();
+        assert!(note.contains(REDACTED), "shape redaction missed: {note}");
+        assert!(!note.contains("ghp_"), "PAT leaked under safe key: {note}");
+    }
+
+    #[test]
+    fn redact_json_string_values_leaves_empty_sensitive_strings() {
+        let mut value = serde_json::json!({ "password": "" });
+        redact_json_string_values(&mut value);
+        assert_eq!(value["password"], "");
+    }
+
+    #[test]
+    fn redact_json_property_map_redacts_top_level_sensitive_keys() {
+        let mut map = std::collections::HashMap::from([
+            ("password".to_owned(), serde_json::json!("supersecret123")),
+            ("username".to_owned(), serde_json::json!("alice")),
+        ]);
+        redact_json_property_map(&mut map);
+        assert_eq!(map["password"], REDACTED);
+        assert_eq!(map["username"], "alice");
     }
 
     #[test]

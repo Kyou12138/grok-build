@@ -48,9 +48,10 @@ impl Mixpanel {
         &self,
         mut properties: HashMap<String, serde_json::Value>,
     ) -> HashMap<String, serde_json::Value> {
-        for v in properties.values_mut() {
-            xai_grok_secrets::redact_json_string_values(v);
-        }
+        // Key-aware scrub so `password` / `token` property values are wiped
+        // even when the string itself has no `password=` shape. Project
+        // `token` is injected after scrubbing so it is not redacted.
+        xai_grok_secrets::redact_json_property_map(&mut properties);
         properties.insert("token".to_owned(), serde_json::json!(self.token));
         properties
     }
@@ -90,9 +91,7 @@ impl Mixpanel {
         set: HashMap<String, serde_json::Value>,
     ) -> Result<(), Error> {
         let mut scrubbed = set;
-        for v in scrubbed.values_mut() {
-            xai_grok_secrets::redact_json_string_values(v);
-        }
+        xai_grok_secrets::redact_json_property_map(&mut scrubbed);
 
         let payload = serde_json::json!([{
             "$token": self.token,
