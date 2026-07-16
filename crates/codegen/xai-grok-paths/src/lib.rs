@@ -42,12 +42,29 @@ pub fn to_relative_path(root: &Path, abs_path: &Path) -> PathBuf {
 }
 
 /// Convert a relative path to absolute by joining with root.
+///
+/// Paths that are absolute **or** root-relative (e.g. Windows `\Windows` /
+/// `/foo`, which are not `is_absolute()` but carry a root) are returned
+/// unchanged so `root.join` cannot replace the path after a drive letter.
 pub fn from_relative_path(root: &Path, rel_path: &Path) -> PathBuf {
-    if rel_path.is_absolute() {
+    if is_absolute_or_root_relative(rel_path) {
         rel_path.to_path_buf()
     } else {
         root.join(rel_path)
     }
+}
+
+/// True when `path` must not be treated as a workspace-relative segment.
+///
+/// Rejects:
+/// - absolute paths (`/home/...`, `C:\...`)
+/// - root-relative paths (`\Windows`, `/foo` on Windows — `has_root()` but
+///   not always `is_absolute()`)
+/// - Windows drive-relative paths with a prefix only (`C:foo`)
+fn is_absolute_or_root_relative(path: &Path) -> bool {
+    use std::path::Component;
+    path.components()
+        .any(|c| matches!(c, Component::Prefix(_) | Component::RootDir))
 }
 
 /// Resolve `.` and `..` components without touching the filesystem.
@@ -214,10 +231,11 @@ impl ToAbsPath for String {
 pub struct RelPathBuf(camino::Utf8PathBuf);
 
 impl RelPathBuf {
-    /// Create from a string or PathBuf. Errors if absolute or not UTF-8.
+    /// Create from a string or PathBuf. Errors if not a plain relative path
+    /// (absolute, root-relative, or Windows drive-relative) or not UTF-8.
     pub fn new(path: impl Into<PathBuf>) -> Result<Self, RelPathError> {
         let path = path.into();
-        if path.is_absolute() {
+        if is_absolute_or_root_relative(&path) {
             return Err(RelPathError::NotRelative {
                 input: path.display().to_string(),
             });
@@ -317,7 +335,7 @@ impl TryFrom<camino::Utf8PathBuf> for RelPathBuf {
     type Error = RelPathError;
 
     fn try_from(path: camino::Utf8PathBuf) -> Result<Self, Self::Error> {
-        if path.is_absolute() {
+        if is_absolute_or_root_relative(path.as_std_path()) {
             return Err(RelPathError::NotRelative {
                 input: path.into_string(),
             });
@@ -426,10 +444,25 @@ mod tests {
         assert_eq!(rel.as_str(), "src/main.rs");
     }
 
+    #[cfg(unix)]
     #[test]
     fn test_rel_path_buf_new_absolute_fails() {
         let result = RelPathBuf::new("/absolute/path");
         assert!(result.is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_rel_path_buf_new_rejects_windows_non_relative() {
+        // Fully absolute.
+        assert!(RelPathBuf::new(r"C:\absolute\path").is_err());
+        // Root-relative: not is_absolute() on Windows, but has_root().
+        assert!(RelPathBuf::new(r"\Windows\System32").is_err());
+        assert!(RelPathBuf::new("/absolute/path").is_err());
+        // Drive-relative prefix only.
+        assert!(RelPathBuf::new(r"C:foo").is_err());
+        // Plain relative still accepted.
+        assert!(RelPathBuf::new(r"src\main.rs").is_ok());
     }
 
     #[cfg(unix)]
@@ -537,11 +570,35 @@ mod tests {
         assert_eq!(deserialized, rel);
     }
 
+    #[cfg(unix)]
     #[test]
     fn test_rel_path_buf_serde_absolute_fails() {
         let json = "\"/absolute/path\"";
         let result: Result<RelPathBuf, _> = serde_json::from_str(json);
         assert!(result.is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_rel_path_buf_serde_rejects_windows_absolute() {
+        let json = r#""C:\\absolute\\path""#;
+        let result: Result<RelPathBuf, _> = serde_json::from_str(json);
+        assert!(result.is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn from_relative_path_does_not_join_root_relative() {
+        let root = Path::new(r"D:\project");
+        // Joining a root-relative path would replace the path after the drive.
+        assert_eq!(
+            from_relative_path(root, Path::new(r"\Windows\System32")),
+            PathBuf::from(r"\Windows\System32")
+        );
+        assert_eq!(
+            from_relative_path(root, Path::new(r"src\main.rs")),
+            PathBuf::from(r"D:\project\src\main.rs")
+        );
     }
 
     // Tests for ToAbsPath on &str and String
